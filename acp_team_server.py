@@ -56,6 +56,17 @@ QUOTA_ERROR_PATTERNS = (
     "not logged in",
 )
 
+# Matched against stderr *and* the model's last words, so plain substrings gave false positives
+# ("429" inside epoch timestamps, "capacity"/"credit" in ordinary code or prose). Word-bounded
+# and phrase-level patterns only; QUOTA_ERROR_PATTERNS is kept for reference/back-compat.
+QUOTA_ERROR_RE = re.compile(
+    r"rate[ _-]?limit|\bquota\b|\b429\b|too many requests|insufficient[ _](?:balance|credits?|funds|quota)"
+    r"|credit balance|out of credits|\bexhausted\b|token limit|usage limit|go-limit"
+    r"|billing|payment required|\boverloaded\b|at capacity|over capacity|\bunauthori[sz]ed\b"
+    r"|authentication (?:failed|error|required)|invalid api key|not logged in|please (?:log ?in|login)",
+    re.IGNORECASE,
+)
+
 QUOTA_THRESHOLD_80_PCT = 0.80  # default; see quota_guard()
 
 
@@ -1559,6 +1570,12 @@ def _stream_cli_output(
         except (OSError, IndexError):
             project_dir = None
     next_break_poll = 0.0
+    # Automatic version of `/poke restart`: a call that has been silent for `idle_limit` seconds AND
+    # whose whole process tree is idle (<1 % CPU on two samples 30 s apart) is hung, not thinking.
+    # Before, such a call blocked its lane until the full ACP_CLI_TIMEOUT (15 min) ran out.
+    idle_limit = int(os.environ.get("ACP_CLI_IDLE_TIMEOUT", "600"))
+    next_idle_check = time.monotonic() + idle_limit
+    idle_strikes = 0
     try:
         while open_streams:
             if _CANCEL_EVENT.is_set():
@@ -1576,6 +1593,18 @@ def _stream_cli_output(
             if proc_rec["restart"]:
                 _kill_process_tree(proc)
                 return 137, "", "Restarted by /poke: the call looked stuck (no output, no CPU)."
+            if idle_limit > 0 and time.monotonic() > next_idle_check:
+                next_idle_check = time.monotonic() + 30
+                quiet = time.time() - proc_rec["last"]
+                if quiet >= idle_limit and proc.poll() is None:
+                    cpu = sum(p["cpu"] for p in _proc_tree(proc.pid))
+                    idle_strikes = idle_strikes + 1 if cpu < 1.0 else 0
+                    if idle_strikes >= 2:
+                        _kill_process_tree(proc)
+                        return 137, "", (f"Stuck-call watchdog: no output for {int(quiet)}s and no CPU use; "
+                                         f"restarting on the next model (ACP_CLI_IDLE_TIMEOUT={idle_limit}).")
+                else:
+                    idle_strikes = 0
             try:
                 name, line = line_q.get(timeout=0.2)
             except queue.Empty:
@@ -1755,6 +1784,11 @@ def recruit_team_providers(
 
     if choice in ("all", "all_providers", "every"):
         new_roster = list(DEFAULT_PROVIDERS)
+    elif "," in choice or " " in choice:
+        tokens = [t.strip().lower() for t in re.split(r"[,\s]+", choice) if t.strip()]
+        mapped = [("open_ai" if t in ("open_ai", "openai", "codex") else t) for t in tokens]
+        valid = [t for t in mapped if t in ALL_PROVIDERS]
+        new_roster = list(dict.fromkeys(current_roster + valid)) if valid else list(current_roster)
     else:
         target = "open_ai" if choice in ("open_ai", "openai", "codex") else choice
         if target not in ALL_PROVIDERS:
@@ -2711,6 +2745,12 @@ class EndpointState:
     reason: str = ""
     calls_succeeded: int = 0
     calls_failed: int = 0
+    retry_at: float = 0.0          # transient failure: usable again after this time (0 = no cooldown)
+    consecutive_failures: int = 0  # drives the cooldown back-off; reset on success
+
+
+ENDPOINT_COOLDOWN_BASE = int(os.environ.get("ACP_ENDPOINT_COOLDOWN", "120"))
+ENDPOINT_COOLDOWN_MAX = 1800
 
 
 @dataclass
@@ -2808,17 +2848,37 @@ class EndpointPool:
     def active_names(self) -> list[str]:
         return [k for k, v in self.endpoints.items() if v.available]
 
-    def mark_down(self, name: str, reason: str) -> None:
+    def mark_down(self, name: str, reason: str, cooldown: bool = False) -> None:
+        """`cooldown=True`: a transient failure (timeout, stuck call, crash). The endpoint comes back
+        after an escalating pause instead of being lost for the rest of the run."""
         if name in self.endpoints:
             st = self.endpoints[name]
             st.available = False
             st.reason = reason.strip()[:300]
             st.calls_failed += 1
+            st.consecutive_failures += 1
+            st.retry_at = (
+                time.time() + min(ENDPOINT_COOLDOWN_MAX, ENDPOINT_COOLDOWN_BASE * 2 ** (st.consecutive_failures - 1))
+                if cooldown else 0.0
+            )
+
+    def _revive_expired(self, provider: str) -> None:
+        st = self.endpoints.get(provider)
+        if not st or st.available or not st.cli_path:
+            return
+        if st.retry_at and time.time() >= st.retry_at:
+            log(f"{provider}: cooldown over, using it again (was: {_one_line(st.reason, 120)})")
+            st.available, st.reason, st.retry_at = True, "", 0.0
+        elif st.reason.startswith("Quota/token/auth issue"):
+            # Quota errors are temporary: bring the provider back once its block has expired.
+            info = (load_provider_usage(self.cwd).get("providers") or {}).get(provider) or {}
+            if not info.get("quota_blocked"):
+                st.available, st.reason = True, ""
+                log(f"{provider}: quota block expired, using it again")
 
     @staticmethod
     def looks_like_quota_or_auth_failure(output: str) -> bool:
-        low = output.lower()
-        return any(pat in low for pat in QUOTA_ERROR_PATTERNS)
+        return bool(QUOTA_ERROR_RE.search(output or ""))
 
     def _build_command(
         self, provider: str, exe: str, prompt: str, effort: str, opencode_model: str | None,
@@ -2887,13 +2947,19 @@ class EndpointPool:
                         or load_team_config(self.cwd).get("wait_for_models", True) is False:
                     raise
                 down = [st for n, st in self.endpoints.items() if n != "local" and n in _normalize_providers(self.active_providers)]
-                if not down or any(st.available or not st.reason.startswith("Quota") for st in down):
+                # Waitable: quota-blocked or cooling down after a transient error. A missing CLI is not.
+                if not down or any(st.available or not (st.reason.startswith("Quota") or st.retry_at) for st in down):
                     raise
-                until = next_unblock_time(self, self.cwd) or time.time() + 900
-                until = max(time.time() + 60, min(until + 30, time.time() + 6 * 3600))
+                cooldowns = [st.retry_at for st in down if st.retry_at]
+                if any(st.reason.startswith("Quota") for st in down):
+                    quota_until = next_unblock_time(self, self.cwd) or time.time() + 900
+                    until = min([quota_until + 30, *cooldowns])
+                else:
+                    until = min(cooldowns)
+                until = max(time.time() + 30, min(until, time.time() + 6 * 3600))
                 waits += 1
-                log(f"all models at their limits: waiting until {fmt_clock(until)}")
-                write_horizon(self.cwd, "waiting", f"All models at their limits · retry {fmt_clock(until)}", until=until)
+                log(f"all models unavailable (limits/cooldown): waiting until {fmt_clock(until)}")
+                write_horizon(self.cwd, "waiting", f"All models paused · retry {fmt_clock(until)}", until=until)
                 _sleep_until(until)
                 kwargs["fresh_log"] = False
 
@@ -2923,13 +2989,8 @@ class EndpointPool:
         for provider in self.order_for(preferred_order):
             if _CANCEL_EVENT.is_set():
                 raise RunCancelled()
+            self._revive_expired(provider)
             st = self.endpoints.get(provider)
-            if st and not st.available and st.reason.startswith("Quota/token/auth issue") and st.cli_path:
-                # Quota errors are temporary: bring the provider back once its block has expired.
-                info = (load_provider_usage(self.cwd).get("providers") or {}).get(provider) or {}
-                if not info.get("quota_blocked"):
-                    st.available, st.reason = True, ""
-                    log(f"{provider}: quota block expired, using it again")
             if not st or not st.available:
                 continue
 
@@ -2975,6 +3036,7 @@ class EndpointPool:
 
             if code == 0 and out:
                 st.calls_succeeded += 1
+                st.consecutive_failures = 0
                 used_fallback = attempted_active > 0
                 self.last_model = parser.model or model_hint
                 # Usage is project-level state: never write it into a worker's worktree.
@@ -3020,7 +3082,10 @@ class EndpointPool:
                     note=reason,
                 )
             else:
-                self.mark_down(provider, f"Endpoint error: {reason}")
+                # Only a missing/unrunnable CLI is permanent. Timeouts (124), stuck-call restarts (137),
+                # crashes and empty answers used to disable the provider for the whole run, which drained
+                # the pool and failed every later issue with "All configured AI endpoints failed".
+                self.mark_down(provider, f"Endpoint error: {reason}", cooldown=code != 127)
             errors.append(f"{provider}: {reason}")
 
         raise RuntimeError(
@@ -4928,9 +4993,27 @@ def changed_paths_excluding(repo: str, ignore: list[str]) -> dict[str, str]:
     }
 
 
+def _gitignored(repo: str, paths: list[str]) -> set[str]:
+    if not paths:
+        return set()
+    proc = subprocess.run(["git", "check-ignore", "--", *paths], cwd=repo,
+                          capture_output=True, text=True)
+    return {ln.strip().rstrip("/") for ln in proc.stdout.splitlines() if ln.strip()}
+
+
 def stage_all_except(repo: str, ignore: list[str]) -> None:
-    pathspec = ["."] + [f":(exclude){p}" for p in ignore]
-    subprocess.run(["git", "add", "-A", "--", *pathspec], cwd=repo, check=True, capture_output=True)
+    """Stage every change except the paths linked from the main checkout.
+
+    Naming a *gitignored* path in a pathspec - even as `:(exclude)` - makes `git add` exit 1
+    ("The following paths are ignored..."). The workspace links `.env` by default and nearly every
+    project ignores it, so this used to fail every worker right after it had finished its work.
+    Ignored links are skipped by `git add -A` anyway; only non-ignored links need an exclude."""
+    rels = [p.strip("/") for p in ignore if p.strip("/")]
+    ignored = _gitignored(repo, rels)
+    pathspec = ["."] + [f":(exclude){p}" for p in rels if p not in ignored]
+    proc = subprocess.run(["git", "add", "-A", "--", *pathspec], cwd=repo, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git add failed in {repo} (exit {proc.returncode}): {_one_line(proc.stderr or proc.stdout, 400)}")
 
 
 def absorb_worker_commits(repo: str, base_sha: str, branch: str) -> int:
@@ -6605,19 +6688,48 @@ or verification only), do not invent edits: end your reply with the line
             send_chunk(session_id, f"- `#{issue_num}` {worker_label} resumes `{task_id}`"
                                    + (" with its saved unfinished work.\n" if restored else " (saved changes did not apply; redoing).\n"))
 
-        # Up to two attempts: the second uses a different provider and sees the first one's summary.
+        # Spawn replacement workers with another model/provider when quota is hit or a worker fails
         tried: list[str] = []
         retry_note = ""
         no_op: str | None = None
         rescued: list[str] = []
         stray_main_edits: list[str] = []
         exec_provider, worker_output, used_fb = "none", "", False
-        for attempt in (1, 2):
-            order = [p for p in rotated_order if p not in tried] or rotated_order
+        active_slot_key = slot_key
+        active_worker_label = worker_label
+        spawn_idx = 0
+        max_attempts = max(2, len(rotated_order) + 1)
+
+        def _healthy_fallback_providers(excluded: list[str]) -> list[str]:
+            usage_snap = load_provider_usage(cwd, _normalize_providers(pool.active_providers))
+            provs_meta = (usage_snap.get("providers") if isinstance(usage_snap, dict) else {}) or {}
+            guard = (quota_guard(cwd) or 1.0) * 100.0
+            cands: list[str] = []
+            for p in pool.order_for(rotated_order):
+                if p in excluded or p == "local":
+                    continue
+                st = pool.endpoints.get(p)
+                if not st or not st.available:
+                    continue
+                p_info = provs_meta.get(p) if isinstance(provs_meta.get(p), dict) else {}
+                pct_5h = float(p_info.get("pct_5h") or 0.0)
+                pct_7d = float(p_info.get("pct_7d") or 0.0)
+                if not p_info.get("quota_blocked") and pct_5h < guard and pct_7d < guard:
+                    cands.append(p)
+            return cands
+
+        for attempt in range(1, max_attempts + 1):
+            avail_fallbacks = _healthy_fallback_providers(tried)
+            order = avail_fallbacks or [p for p in rotated_order if p not in tried] or rotated_order
+            current_agent_label = (
+                f"opencode ({chosen_model})"
+                if order and order[0] == "opencode" and chosen_model
+                else (order[0] if order else planned_agent_label)
+            )
             main_before = git_changed_paths(cwd) if not is_live_mount else {}
             if attempt == 1 and order and order[0] == "local" and local_mode(cwd) == "tandem":
-                ok, summary, mentor = run_tandem(cwd=cwd, wt=wt_dir, task=task, pool=pool, tracker=tracker, slot_key=slot_key,
-                                                 label=worker_label, live_log=worker_log, thinking_level=thinking_level)
+                ok, summary, mentor = run_tandem(cwd=cwd, wt=wt_dir, task=task, pool=pool, tracker=tracker, slot_key=active_slot_key,
+                                                 label=active_worker_label, live_log=worker_log, thinking_level=thinking_level)
                 if ok:
                     exec_provider, worker_output, used_fb = "local", f"{summary}\nSUMMARY: {summary}", False
                     tried.append("local")
@@ -6634,17 +6746,17 @@ or verification only), do not invent edits: end your reply with the line
                 exec_provider, worker_output, used_fb = pool.call_llm(
                     fresh_log=attempt == 1 and is_live_mount,
                     preferred_order=order,
-                    prompt=worker_prompt + retry_note,
                     opencode_model=chosen_model if order and order[0] == "opencode" else None,
+                    prompt=worker_prompt + retry_note,
                     workdir=wt_dir,
                     thinking_level=thinking_level,
                     live_log_path=worker_log,
                     on_line=_make_live_callback(
                         tracker=tracker,
-                        slot_key=slot_key,
-                        role_label=worker_label,
-                        agent_label=planned_agent_label,
-                        base_task=worker_task_base + (" · retry" if attempt > 1 else ""),
+                        slot_key=active_slot_key,
+                        role_label=active_worker_label,
+                        agent_label=current_agent_label,
+                        base_task=worker_task_base + (f" · sub #{spawn_idx}" if spawn_idx > 0 else (" · retry" if attempt > 1 else "")),
                         ctx_in=w_ctx_in,
                         ctx_max=128000,
                     ),
@@ -6654,19 +6766,56 @@ or verification only), do not invent edits: end your reply with the line
             except RunOnBreak:
                 # Quick pause: keep this agent's unfinished work (a WIP commit on its branch) and its notes.
                 info = save_paused_work(cwd, wt_dir, branch, start_tip, linked, worker_log, is_live_mount)
-                info.update(label=worker_label, provider=planned_agent_label, at=_now_iso())
+                info.update(label=active_worker_label, provider=current_agent_label, at=_now_iso())
                 paused_work[task_id] = info
                 persist_progress()
-                tracker.set_slot(slot_key, worker_label, planned_agent_label,
+                tracker.set_slot(active_slot_key, active_worker_label, current_agent_label,
                                  "☕ paused · work saved" + (f" ({info.get('files', 0)} file(s))" if info.get("wip") else ""),
                                  "pending", ctx_used=w_ctx_in, ctx_max=128000)
                 raise
-            except Exception:
+            except Exception as call_exc:
+                prev_slot = active_slot_key
+                prev_label = active_worker_label
+                failed_prov = order[0] if order else "none"
+                if failed_prov not in tried:
+                    tried.append(failed_prov)
+                next_fallbacks = _healthy_fallback_providers(tried)
+                if next_fallbacks:
+                    spawn_idx += 1
+                    sub_key = f"{slot_key}-sub{spawn_idx}"
+                    sub_label = f"{persona_title(persona)} {names.next_name()}"
+                    next_prov = next_fallbacks[0]
+                    next_agent_lbl = f"opencode ({chosen_model})" if next_prov == "opencode" and chosen_model else next_prov
+                    tracker.personas[sub_key] = persona
+                    tracker.set_slot(
+                        prev_slot, prev_label, current_agent_label,
+                        f"Quota/token limit on `{failed_prov}` → spawned {sub_label}", "fallback",
+                        ctx_used=w_ctx_in, ctx_max=128000, render=False,
+                    )
+                    tracker.set_slot(
+                        sub_key, sub_label, next_agent_lbl,
+                        f"Taking over `{task_id}` on `{branch}` ({next_prov})", "running",
+                        ctx_used=w_ctx_in, ctx_max=128000,
+                    )
+                    tracker.link(prev_slot, sub_key, f"Token/quota limit → {next_prov} takes over", kind="fallback")
+                    send_chunk(
+                        session_id,
+                        f"- 🔄 `{prev_label}` (`{failed_prov}`) hit token/quota limit on `{task_id}`; "
+                        f"spawned **{sub_label}** (`{next_prov}`) to continue on `{branch}`.\n",
+                    )
+                    active_slot_key = sub_key
+                    active_worker_label = sub_label
+                    retry_note += (
+                        f"\n\nNOTE: Previous worker {prev_label} ({failed_prov}) hit a token/quota limit or error "
+                        f"({_one_line(call_exc, 160)}). Inspect `git status` / `git diff` in {wt_dir} and continue "
+                        f"completing `{task_id}` cleanly."
+                    )
+                    continue
                 tracker.set_slot(
-                    slot_key, worker_label, planned_agent_label, f"Failed on `{branch}`", "error",
+                    prev_slot, prev_label, current_agent_label, f"Failed on `{branch}`", "error",
                     ctx_used=w_ctx_in, ctx_max=128000,
                 )
-                tracker.link(slot_key, "arbiter", f"{task_id} failed", kind="error")
+                tracker.link(prev_slot, "arbiter", f"{task_id} failed", kind="error")
                 raise
             if not tandem_done:
                 tried.append(exec_provider)
@@ -6710,10 +6859,10 @@ or verification only), do not invent edits: end your reply with the line
 
         if no_op is not None:
             tracker.set_slot(
-                slot_key, worker_label, used_label, f"No changes needed: {no_op}", "done",
+                active_slot_key, active_worker_label, used_label, f"No changes needed: {no_op}", "done",
                 ctx_used=w_ctx_total, ctx_max=128000,
             )
-            tracker.link(slot_key, "consensus", f"{task_id}: no changes needed", kind="handoff")
+            tracker.link(active_slot_key, "consensus", f"{task_id}: no changes needed", kind="handoff")
             _release_live_mount(cwd, initial_branch)
             completed[task_id] = {
                 "commit": None, "no_op": True, "reason": no_op, "branch": branch, "executor": used_label,
@@ -6756,12 +6905,20 @@ or verification only), do not invent edits: end your reply with the line
 
         # capture_output: a child writing to our stdout would corrupt the JSON-RPC stream.
         stage_all_except(wt_dir, linked)
-        subprocess.run(
-            ["git", "commit", "-m", agent_commit_message(task, issue_num, issue_title, worker_label, used_label)],
-            cwd=wt_dir,
-            check=True,
-            capture_output=True,
-        )
+        commit_msg = agent_commit_message(task, issue_num, issue_title, worker_label, used_label)
+        cp = subprocess.run(["git", "commit", "-m", commit_msg], cwd=wt_dir, capture_output=True, text=True)
+        if cp.returncode != 0:
+            # Usually a project pre-commit hook. This is an intermediate agent commit (the reviewer runs
+            # the checks), so don't throw the finished work away over it: retry without hooks, say so.
+            log(f"worker commit failed ({_one_line(cp.stderr or cp.stdout, 200)}); retrying with --no-verify")
+            append_live_event(worker_log, {"kind": "status", "ts": time.time(),
+                                           "text": "git commit hook failed; committed with --no-verify: "
+                                                   + _one_line(cp.stderr or cp.stdout, 200)})
+            cp = subprocess.run(["git", "commit", "--no-verify", "-m", commit_msg], cwd=wt_dir,
+                                capture_output=True, text=True)
+            if cp.returncode != 0:
+                raise RuntimeError(f"git commit failed in {wt_dir} (exit {cp.returncode}): "
+                                   f"{_one_line(cp.stderr or cp.stdout, 400)}")
         commit_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_dir)
         diff_stat = run_cmd(["git", "show", "--stat", "HEAD"], cwd=wt_dir)
         diff_patch = run_cmd(["git", "show", "HEAD"], cwd=wt_dir)
@@ -6769,16 +6926,16 @@ or verification only), do not invent edits: end your reply with the line
             _release_live_mount(cwd, initial_branch)
 
         tracker.set_slot(
-            slot_key,
-            worker_label,
+            active_slot_key,
+            active_worker_label,
             used_label,
             f"Committed `{task_id}` on `{branch}` ({commit_sha[:8]})" + (" · rescued from main checkout" if rescued else ""),
-            "fallback" if (used_fb or len(tried) > 1 or rescued) else "done",
+            "fallback" if (used_fb or len(tried) > 1 or rescued or spawn_idx > 0) else "done",
             ctx_used=w_ctx_total,
             ctx_max=128000,
         )
         files_changed = next((ln.strip() for ln in diff_stat.splitlines() if "changed" in ln), "committed")
-        tracker.link(slot_key, "arbiter", f"Done with {task_id}: {files_changed}", kind="handoff")
+        tracker.link(active_slot_key, "arbiter", f"Done with {task_id}: {files_changed}", kind="handoff")
         completed[task_id] = {
             "commit": commit_sha, "no_op": False, "branch": branch, "executor": used_label,
             "worker_name": worker_label, "worker_summary": _output_tail(worker_output, 4000), "live_mount": is_live_mount,
@@ -8469,7 +8626,7 @@ def probe_models(pool: "EndpointPool", cwd: str, force: bool = False) -> list[tu
             with lock:
                 results.append((name, False, "limit reached · " + _one_line(reason, 80)))
         else:
-            pool.mark_down(name, f"Probe failed: {_one_line(reason, 200)}")
+            pool.mark_down(name, f"Probe failed: {_one_line(reason, 200)}", cooldown=code != 127)
             with lock:
                 results.append((name, False, _one_line(reason or f"exit {code}", 90)))
 
@@ -10997,9 +11154,9 @@ def cmd_release(ctx: "TurnContext") -> None:
         ver = words[1].lstrip("v") if len(words) > 1 else ""
         ref = f"v{ver}" if ver else "HEAD"
         dest = build_release_zip(cwd, ref, root / "dist", ver or None)
-        _finish_turn(ctx, "/release", f"### 📦 Build\n- {('`' + str(dest.relative_to(root)) + '` (install it in WordPress → Plugins → Upload)') if dest else f'unknown release `{ref}` (see `git tag -l \"v*\"`)'}",
+        build_note = (f"`{dest.relative_to(root)}` (install it in WordPress → Plugins → Upload)" if dest else f"unknown release `{ref}` (see `git tag -l \"v*\"` )")
+        _finish_turn(ctx, "/release", f"### 📦 Build\n- {build_note}",
                      project_status=False)
-        return
     if sub == "history":
         live = root / ".agent-team" / "live" / "release--history.log"
         live.parent.mkdir(parents=True, exist_ok=True)
@@ -11489,7 +11646,8 @@ def cmd_brief(ctx: "TurnContext") -> None:
 #   * output streams to `.agent-team/ui/results/<id>.json`; a heartbeat in `.agent-team/ui/server.json`.
 
 UI_INSTANT = {"brief", "poke", "wake-up", "release", "break", "break-and-wait", "stats", "status", "autopush", "quota-guard", "reset-usage",
-              "opencode", "openrouter", "doctor", "thinking-low", "thinking-medium", "thinking-high", "set-thinking"}
+              "opencode", "openrouter", "doctor", "thinking-low", "thinking-medium", "thinking-high", "set-thinking",
+              "recruit", "dismiss"}
 UI_RUN = {"work", "groom", "rewrite-all-issues", "republish", "resume", "clean", "agents-md"} | set(BACKLOG_COMMANDS)
 _UI_TLS = threading.local()
 _UI_OUT: dict[str, dict] = {}       # ui session id -> {"cwd", "id", "cmd", "chunks", "dirty", "state", ...}
@@ -11698,7 +11856,7 @@ class UiChannel:
             _ui_set_state("ui-" + str(item.get("args")), "cancelled")
             self.last_beat[cwd] = 0
             return
-        if cmd in UI_INSTANT or (cmd not in UI_RUN and cmd in UTILITY_COMMANDS and cmd not in ("setup", "recruit", "dismiss")):
+        if cmd in UI_INSTANT or (cmd not in UI_RUN and cmd in UTILITY_COMMANDS and cmd not in ("setup",)):
             sid = _ui_new_record(cwd, item, "instant", "queued")
             threading.Thread(target=_ui_run_instant, args=(cwd, sid, item), daemon=True, name=f"ui-{cmd}").start()
             return

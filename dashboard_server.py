@@ -4300,9 +4300,9 @@ HTML_PAGE = r"""<!doctype html>
       const title = svgEl("title", {}, g);
 
       const bubble = svgEl("g", { class: "net-bubble", opacity: 0 }, net.layers.bubbles);
-      const bubbleRect = svgEl("rect", { rx: 12, ry: 12, height: 30 }, bubble);
+      const bubbleRect = svgEl("rect", { rx: 4, ry: 4, height: 30 }, bubble);
       const bubbleTail = svgEl("path", { d: "M-7 0 L0 9 L7 0 Z" }, bubble);
-      const bubbleHead = svgEl("text", { class: "net-bubble-head", y: 19.5 }, bubble);
+      const bubbleHead = svgEl("text", { class: "net-bubble-head", y: 17.5 }, bubble);
       const bubbleText = svgEl("text", { class: "net-bubble-text", y: 19.5 }, bubble);
 
       const hub = net.nodes.get("zed");
@@ -4325,6 +4325,7 @@ HTML_PAGE = r"""<!doctype html>
     function netRemoveNode(key) {
       const n = net.nodes.get(key);
       if (!n) return;
+      if (n.pinnedActs) { n.pinnedActs.forEach(p => p.g && p.g.remove()); n.pinnedActs = []; }
       n.g.remove();
       n.bubble.remove();
       if (n.thought) n.thought.remove();
@@ -4401,7 +4402,23 @@ HTML_PAGE = r"""<!doctype html>
       return ["⚙️", fb ? fb[0] : "", `${ev.tool}: ${text.slice(0, 50)}`];
     }
     function spawnAct(n, icon, badge, tip, delay) {
-      if (!n || n.collapsed || n.parked || NET_REDUCED || !net.layers.acts) return;
+      if (!n || n.collapsed || n.parked || !net.layers.acts) return;
+      // Keep a persistent rail of up to 3 recent action icons visible in normal view alongside the floating burst
+      n.pinnedActs = n.pinnedActs || [];
+      const sig = icon + "|" + badge + "|" + tip;
+      if (!n.pinnedActs.some(p => p.sig === sig)) {
+        const gPin = svgEl("g", { class: "net-act net-act-pinned", opacity: 0.96 }, net.layers.acts);
+        svgEl("circle", { r: 11.5 }, gPin);
+        const mPin = svgEl("text", { class: "act-main", y: 4.5, style: "font-size:12.5px" }, gPin);
+        mPin.textContent = icon;
+        if (badge) { const bPin = svgEl("text", { class: "act-badge", x: 8, y: 11 }, gPin); bPin.textContent = badge; }
+        svgEl("title", {}, gPin).textContent = tip || "";
+        n.pinnedActs.push({ sig, g: gPin, ts: performance.now() });
+        while (n.pinnedActs.length > 3) {
+          const old = n.pinnedActs.shift();
+          if (old && old.g) old.g.remove();
+        }
+      }
       if (net.acts.filter(a => a.n === n).length >= 4) return;  // never a swarm
       const g = svgEl("g", { class: "net-act", opacity: 0 }, net.layers.acts);
       svgEl("circle", { r: 13 }, g);
@@ -4414,30 +4431,54 @@ HTML_PAGE = r"""<!doctype html>
       netKick();
     }
     function actsTick(now) {
+      // Position persistent floating action icons cleanly beside each visible node in normal view
+      for (const n of net.nodes.values()) {
+        if (!n.pinnedActs || !n.pinnedActs.length) continue;
+        if (n.collapsed || n.parked || n.x == null) {
+          n.pinnedActs.forEach(p => setA(p.g, "opacity", "0"));
+          continue;
+        }
+        const total = n.pinnedActs.length;
+        n.pinnedActs.forEach((p, idx) => {
+          const angle = -0.35 + (idx - (total - 1) / 2) * 0.52;
+          const dist = NET_R + 18;
+          const px = n.x + Math.cos(angle) * dist;
+          const py = n.y + Math.sin(angle) * dist;
+          const bob = NET_REDUCED ? 0 : Math.sin(now / 520 + idx * 1.4) * 1.6;
+          setA(p.g, "transform", `translate(${px.toFixed(1)},${(py + bob).toFixed(1)})`);
+          setA(p.g, "opacity", "0.96");
+        });
+      }
       const LIFE = 2700;
       net.acts = net.acts.filter(a => {
         const age = now - a.t0;
         if (age < 0) return true;
         if (age > LIFE || !net.nodes.has(a.n.key) || a.n.collapsed) { a.g.remove(); return false; }
         const p = age / LIFE;
-        const pop = age < 320 ? 1 + 0.35 * Math.sin((age / 320) * Math.PI) * (1 - age / 320) : 1;  // pops, then floats
+        const pop = !NET_REDUCED && age < 320 ? 1 + 0.35 * Math.sin((age / 320) * Math.PI) * (1 - age / 320) : 1;
         const scale = Math.min(1, age / 140) * pop;
-        const x = a.n.x + a.side * (NET_R + 12 + p * 16) + Math.sin(age / 340) * 3 + a.drift * p;
+        const x = a.n.x + a.side * (NET_R + 14 + p * 16) + (NET_REDUCED ? 0 : Math.sin(age / 340) * 3) + a.drift * p;
         const y = a.n.y - 6 - p * 62;
         const op = age < 180 ? age / 180 : p > 0.62 ? Math.max(0, (1 - p) / 0.38) : 1;
-        setA(a.g, "transform", `translate(${x.toFixed(1)},${y.toFixed(1)}) rotate(${(a.spin * p).toFixed(1)}) scale(${scale.toFixed(3)})`);
+        setA(a.g, "transform", `translate(${x.toFixed(1)},${y.toFixed(1)}) rotate(${((NET_REDUCED ? 0 : a.spin) * p).toFixed(1)}) scale(${scale.toFixed(3)})`);
         setA(a.g, "opacity", op.toFixed(2));
         return true;
       });
     }
-    /* Called for every status update of a node: new actions → icons; a new subtask → the task card pops up. */
+    /* Called for every status update of a node: new actions → icons; a new subtask → rectangular multi-line comment. */
     function nodeActivity(n, info) {
       if (isHub(n.key)) return;
       const now = performance.now();
       const acts = Array.isArray(info.acts) ? info.acts : [];
       const newest = acts.reduce((m, a) => Math.max(m, Number(a.ts || 0)), 0);
-      if (n.actSeen == null) n.actSeen = newest;  // first sight: history, not news
-      else {
+      if (n.actSeen == null) {
+        n.actSeen = newest;
+        // Seed recent actions immediately so floating icons are visible in normal view on initial load
+        acts.slice(-3).forEach((a, i) => {
+          const [icon, badge, tip] = actIcon(a);
+          spawnAct(n, icon, badge, tip, i * 120);
+        });
+      } else {
         const fresh = acts.filter(a => Number(a.ts || 0) > n.actSeen).slice(-3);
         fresh.forEach((a, i) => {
           if (a.kind === "thought" && now - (n.lastThoughtIcon || 0) < 8000) return;
@@ -4455,16 +4496,19 @@ HTML_PAGE = r"""<!doctype html>
         if (info.status === "error") spawnAct(n, "❌", "", L("error", "Fehler"));
         if (info.status === "fallback") spawnAct(n, "🔁", "", L("switching to a backup model", "wechselt auf ein Ersatzmodell"));
       }
-      // a subtask starts (or the running agent moves on to a new one) → task card
+      // a subtask starts (or the running agent moves on to a new one) → rectangular multi-line speech bubble
       const task = String(info.task || "").replace(/\s+/g, " ").trim();
       if (info.status === "running" && task && (prev !== "running" || task !== n.taskLast)) {
-        if (prev != null || n.taskLast != null) {
-          n.taskHead = task;
-          n.taskPopAt = now;
-          n.taskPopUntil = now + 7000;
-          spawnAct(n, PERSONA_START[n.persona] || PERSONA_START[roleOf(n.key)] || "🛠️", "", L("new task: ", "neue Aufgabe: ") + task.slice(0, 80));
-          if (fun.enabled && sound.enabled) playSound("tap");
-        }
+        const cleanTask = task.replace(/^REVISION\s*\d*\s*[:\-–]?\s*/i, "").trim() || task;
+        n.taskLines = netWrap(cleanTask, 34, 3);
+        n.taskHead = n.taskLines[0] || cleanTask;
+        n.taskPopAt = now;
+        n.taskPopUntil = Infinity;
+        spawnAct(n, PERSONA_START[n.persona] || PERSONA_START[roleOf(n.key)] || "🛠️", "", L("new task: ", "neue Aufgabe: ") + cleanTask.slice(0, 80));
+        if (prev != null && fun.enabled && sound.enabled) playSound("tap");
+      } else if (info.status !== "running") {
+        n.taskLines = [];
+        n.taskHead = "";
       }
       n.taskLast = task;
     }
@@ -5273,8 +5317,9 @@ HTML_PAGE = r"""<!doctype html>
         const hit = now < n.hitUntil;
         if (hit !== n.g.classList.contains("hit")) n.g.classList.toggle("hit", hit);
 
-        // Speech bubble with typewriter reveal of the agent's latest output line.
-        const card = n.taskHead && now < (n.taskPopUntil || 0) && n.status === "running";
+        // Rectangular multi-line speech bubble specifying subtask action at start + live status line.
+        const taskLines = (n.status === "running" && Array.isArray(n.taskLines) && n.taskLines.length) ? n.taskLines : [];
+        const card = taskLines.length > 0 && now < (n.taskPopUntil || 0) && n.status === "running";
         const target = (n.bubbleFull || card) && !n.collapsed ? 1 : 0;
         n.bubbleOpacity += (target - n.bubbleOpacity) * Math.min(1, 0.15 * f);
         if (Math.abs(target - n.bubbleOpacity) < 0.02) n.bubbleOpacity = target;
@@ -5288,28 +5333,37 @@ HTML_PAGE = r"""<!doctype html>
           const typing = shown < full.length && Math.floor(now / 350) % 2 === 0;
           const text = full.slice(0, shown) + (typing ? "▍" : "");
           if (n.bubbleText.textContent !== text) n.bubbleText.textContent = text;
-          // task card: a bold header with the subtask on top of the live line, popping in when a subtask starts
-          const head = card ? netTrunc(n.taskHead, 58) : "";
-          const mkey = full + "|" + head;
+          const headLines = card ? taskLines.map((ln, idx) => (idx === 0 ? "▶ " + ln : ln)) : [];
+          const headSig = headLines.join("\n");
+          const mkey = full + "|" + headSig;
           if (n.bubbleMeasured !== mkey) {
             n.bubbleMeasured = mkey;
-            n.bubbleW = Math.max(44, full ? bubbleTextWidth(full) + 24 : 0, head ? bubbleTextWidth(head, true) + 40 : 0);
+            const maxHeadW = headLines.reduce((m, ln) => Math.max(m, bubbleTextWidth(ln, true) + 26), 0);
+            n.bubbleW = Math.max(64, full ? bubbleTextWidth(full) + 24 : 0, maxHeadW);
           }
-          const two = head && full;  // header + live line; a card without a live line yet is one line
-          const w = n.bubbleW, h = two ? 50 : 30;
-          if (n.bubbleHead.textContent !== (head ? "▶ " + head : "")) n.bubbleHead.textContent = head ? "▶ " + head : "";
-          setA(n.bubbleHead, "x", String(-w / 2 + 12));
-          setA(n.bubbleText, "y", two ? "39.5" : "19.5");
+          const headH = headLines.length ? (headLines.length * 16 + 8) : 0;
+          const w = n.bubbleW, h = headH + (full ? (headLines.length ? 20 : 30) : (headLines.length ? 4 : 30));
+          if (n.bubbleHeadSig !== headSig) {
+            n.bubbleHeadSig = headSig;
+            n.bubbleHead.innerHTML = "";
+            headLines.forEach((ln, idx) => {
+              const ts = svgEl("tspan", { x: String(-w / 2 + 12), y: String(17 + idx * 16) }, n.bubbleHead);
+              ts.textContent = ln;
+            });
+          } else if (headLines.length) {
+            [...n.bubbleHead.children].forEach(ts => setA(ts, "x", String(-w / 2 + 12)));
+          }
+          setA(n.bubbleText, "y", headLines.length ? String(headH + 13) : "19.5");
           setA(n.bubbleRect, "height", String(h));
           const age = card ? now - n.taskPopAt : 9999;
-          const pop = age < 420 && !NET_REDUCED ? 1 + 0.12 * Math.sin((age / 420) * Math.PI) : 1;
+          const pop = age < 420 && !NET_REDUCED ? 1 + 0.10 * Math.sin((age / 420) * Math.PI) : 1;
           const bx = Math.max(w / 2 + 4, Math.min(net.width - w / 2 - 4, n.x));
           setA(n.bubble, "transform", `translate(${bx.toFixed(1)},${(n.y - NET_R - 16 - h).toFixed(1)}) scale(${pop.toFixed(3)})`);
           setA(n.bubbleRect, "x", String(-w / 2));
           setA(n.bubbleRect, "width", String(w));
           setA(n.bubbleText, "x", String(-w / 2 + 12));
           setA(n.bubbleTail, "transform", `translate(${(n.x - bx).toFixed(1)},${h})`);
-          n.bubble.classList.toggle("card", !!head);
+          n.bubble.classList.toggle("card", headLines.length > 0);
         }
       }
 
@@ -7939,6 +7993,12 @@ HTML_PAGE = r"""<!doctype html>
         de: ["GitHub-Releases", "Für jede Versions-Markierung ohne Release ein GitHub-Release mit installierbarem Zip anlegen"], prefix: "github" },
     ];
     const CC_INFO = [
+      { cmd: "recruit", icon: "➕", en: ["Recruit provider", "Add a provider (open_ai, claude, gemini, opencode, all) to the active team"],
+        de: ["Anbieter rekrutieren", "Anbieter (open_ai, claude, gemini, opencode, all) zum Team hinzufügen"],
+        input: { ph: "open_ai · claude · gemini · opencode · all", def: "all" } },
+      { cmd: "dismiss", icon: "➖", en: ["Dismiss provider", "Remove a provider from the active team roster"],
+        de: ["Anbieter entlassen", "Anbieter aus dem aktiven Team entfernen"],
+        input: { ph: "gemini · claude · opencode · open_ai", def: "" } },
       { cmd: "status", icon: "📍", en: ["Status", "Run, team, thinking level, quota"], de: ["Status", "Lauf, Team, Denkstufe, Kontingent"] },
       { cmd: "stats", icon: "📊", en: ["Statistics", "Issues, commits, lines, PRs, tokens"], de: ["Statistik", "Issues, Commits, Zeilen, PRs, Tokens"] },
       { cmd: "doctor", icon: "🩺", en: ["Doctor", "Check CLIs, GitHub login, AGENTS.md"], de: ["Diagnose", "CLIs, GitHub-Login, AGENTS.md prüfen"] },
@@ -7985,6 +8045,11 @@ HTML_PAGE = r"""<!doctype html>
               <section class="cc-sec" data-sec="release">
                 <div class="cc-sec-title">🏷️ ${escapeHtml(L("Versions & releases", "Versionen & Releases"))} <span id="cc-rel-note" class="cc-sec-sub"></span></div>
                 <div class="cc-grid" id="cc-release"></div>
+              </section>
+              <section class="cc-sec" data-sec="roster">
+                <div class="cc-sec-title">🤖 ${escapeHtml(L("Team Roster & Models (/recruit · /dismiss)", "Team & Modelle (/recruit · /dismiss)"))}
+                  <span class="cc-sec-sub">${escapeHtml(L("Select or deselect providers and models used by the team", "Verwendete Anbieter und Modelle an- oder abwählen"))}</span></div>
+                <div class="cc-settings" id="cc-roster"></div>
               </section>
               <section class="cc-sec" data-sec="settings">
                 <div class="cc-sec-title">⚙️ ${escapeHtml(L("Settings", "Einstellungen"))} <span class="cc-sec-sub">${escapeHtml(L("Applied right away, even during a run", "Wirken sofort, auch während eines Laufs"))}</span></div>
@@ -8068,7 +8133,86 @@ HTML_PAGE = r"""<!doctype html>
       ["pointerup", "pointerleave", "pointercancel"].forEach(e => btn.addEventListener(e, stop));
     }
 
+    function renderRosterPanel() {
+      const box = document.getElementById("cc-roster");
+      if (!box) return;
+      const cfg = ccConfig();
+      const act = Array.isArray(ui.data && ui.data.active_providers) ? ui.data.active_providers : [];
+      const limits = Array.isArray(ui.data && ui.data.provider_limits) ? ui.data.provider_limits : [];
+      const limitMap = Object.fromEntries(limits.map(it => [it.provider, it]));
+      const catalog = [
+        { id: "claude", name: "Claude", desc: L("Anthropic Claude CLI", "Anthropic Claude CLI") },
+        { id: "open_ai", name: "OpenAI (Codex)", desc: L("OpenAI Codex CLI", "OpenAI Codex CLI") },
+        { id: "gemini", name: "Gemini (agy)", desc: L("Google Gemini CLI", "Google Gemini CLI") },
+        { id: "opencode", name: "OpenCode", desc: cfg.opencode_model || L("OpenCode Go / configured models", "OpenCode Go / konfigurierte Modelle") },
+        { id: "openrouter", name: "OpenRouter", desc: (limitMap.openrouter && limitMap.openrouter.model) || cfg.openrouter_model || L("Free :free models via OpenRouter", "Kostenlose :free-Modelle über OpenRouter") },
+        { id: "local", name: "Local (Ollama)", desc: (limitMap.local && limitMap.local.model) || cfg.local_model || L("Local Ollama model for mini subtasks", "Lokales Ollama-Modell für Mini-Aufgaben") },
+      ];
+      const sig = JSON.stringify([act, cfg.opencode_model, cfg.openrouter_model, cfg.local_model, limits.map(l => [l.provider, l.model, l.recruited]), lang]);
+      if (box.dataset.sig === sig) return;
+      box.dataset.sig = sig;
+      box.innerHTML = catalog.map(m => {
+        const on = act.includes(m.id);
+        const disableOff = on && act.length <= 1;
+        return `<div class="cc-set">
+          <div>
+            <div class="cc-set-title">${escapeHtml(m.name)} <span class="chip">${on ? escapeHtml(L("Recruited", "Aktiv")) : escapeHtml(L("Dismissed", "Inaktiv"))}</span></div>
+            <div class="cc-set-desc mono">${escapeHtml(m.desc)}</div>
+          </div>
+          <button class="fx-switch ${on ? "on" : ""}" role="switch" aria-checked="${on}" data-roster-prov="${escapeHtml(m.id)}" ${disableOff ? "disabled" : ""} type="button"
+            title="${escapeHtml(on ? "/dismiss " + m.id : "/recruit " + m.id)}">
+            <span class="fx-track"><span class="fx-knob"></span></span>
+          </button>
+        </div>`;
+      }).join("") + `<div class="cc-set" style="grid-column:1/-1">
+        <div>
+          <div class="cc-set-title">${escapeHtml(L("Quick Roster Actions", "Schnellaktionen"))}</div>
+          <div class="cc-set-desc">${escapeHtml(L("Recruit all default providers at once or set a specific OpenCode / OpenRouter model", "Alle Standard-Anbieter rekrutieren oder bestimmtes Modell setzen"))}</div>
+        </div>
+        <div class="cc-chipset">
+          <button class="cc-btn primary" type="button" id="cc-recruit-all">➕ /recruit all</button>
+          <input class="cc-input" id="cc-model-id-input" placeholder="opencode-go/... or model:free" style="width:210px">
+          <button class="cc-btn" type="button" id="cc-apply-model">${escapeHtml(L("Set model", "Modell setzen"))}</button>
+        </div>
+      </div>`;
+      box.querySelectorAll("[data-roster-prov]").forEach(btn => {
+        btn.onclick = () => {
+          const prov = btn.dataset.rosterProv;
+          const currentlyOn = btn.classList.contains("on");
+          if (currentlyOn && act.length <= 1) {
+            toast(L("At least one provider must remain active.", "Mindestens ein Anbieter muss aktiv bleiben."), "error");
+            return;
+          }
+          btn.classList.toggle("on", !currentlyOn);
+          btn.setAttribute("aria-checked", String(!currentlyOn));
+          playSound(!currentlyOn ? "toggleOn" : "toggleOff");
+          if (!currentlyOn) {
+            if (prov === "openrouter") runCommand("openrouter", "on", "/recruit openrouter");
+            else runCommand("recruit", prov, "/recruit " + prov);
+          } else {
+            if (prov === "openrouter") runCommand("openrouter", "off", "/dismiss openrouter");
+            else if (prov === "local") runCommand("setup", "local off", "/dismiss local");
+            else runCommand("dismiss", prov, "/dismiss " + prov);
+          }
+        };
+      });
+      const recAll = document.getElementById("cc-recruit-all");
+      if (recAll) recAll.onclick = () => { feedbackPulse(recAll); runCommand("recruit", "all", "/recruit all"); };
+      const applyModel = document.getElementById("cc-apply-model");
+      if (applyModel) applyModel.onclick = () => {
+        const val = (document.getElementById("cc-model-id-input").value || "").trim();
+        if (!val) return;
+        feedbackPulse(applyModel);
+        if (val.endsWith(":free") || val.startsWith("openrouter/")) {
+          runCommand("openrouter", val.replace(/^openrouter\//, ""), "/openrouter " + val);
+        } else {
+          runCommand("opencode", val, "/opencode " + val);
+        }
+      };
+    }
+
     function renderSettings() {
+      renderRosterPanel();
       const box = document.getElementById("cc-settings");
       if (!box) return;
       const cfg = ccConfig(), act = (ui.data && ui.data.active_providers) || [];
@@ -8180,7 +8324,10 @@ HTML_PAGE = r"""<!doctype html>
       }
       const running = ccRunActive();
       document.querySelectorAll("#cc-start .cc-go").forEach(b => { b.textContent = running ? L("Queue", "Einreihen") : L("Start", "Starten"); });
-      document.querySelectorAll("#cc-info .cc-go").forEach(b => { b.textContent = L("Show", "Zeigen"); });
+      document.querySelectorAll("#cc-info .cc-go").forEach(b => {
+        const cmd = b.closest(".cc-card")?.dataset.cmd;
+        b.textContent = cmd === "recruit" ? L("Recruit", "Rekrutieren") : cmd === "dismiss" ? L("Dismiss", "Entlassen") : L("Show", "Zeigen");
+      });
       document.querySelectorAll("#cc-release .cc-go").forEach(b => { b.textContent = L("Go", "Los"); });
       const note = document.getElementById("cc-start-note");
       if (note) note.textContent = running ? L("A run is in progress: new work is queued and starts right after it — nothing is interrupted.",
