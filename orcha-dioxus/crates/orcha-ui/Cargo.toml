@@ -1,0 +1,24 @@
+[package]
+name = "orcha-ui"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Modular Dioxus SSR/LiveView UI and unified Axum server for the Orcha multi-agent dashboard"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+dioxus = { version = "0.6", default-features = false, features = ["macro", "html", "signals", "hooks"] }
+dioxus-liveview = { version = "0.6", default-features = false, features = ["axum", "multi-thread"] }
+dioxus-ssr = "0.6"
+orcha-core = { path = "../orcha-core" }
+orcha-server = { path = "../orcha-server" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
