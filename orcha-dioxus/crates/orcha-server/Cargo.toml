@@ -1,0 +1,23 @@
+[package]
+name = "orcha-server"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Headless Axum HTTP/SSE backend for the Orcha multi-agent dashboard"
+
+[dependencies]
+axum = "0.7"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false }
+orcha-core = { path = "../orcha-core" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

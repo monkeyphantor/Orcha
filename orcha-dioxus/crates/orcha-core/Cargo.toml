@@ -1,0 +1,17 @@
+[package]
+name = "orcha-core"
+version = "0.1.0"
+edition = "2021"
+description = "Core state, CLI stream parsers, endpoint pool, git/GitHub helpers, and ACP JSON-RPC server for Orcha"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
