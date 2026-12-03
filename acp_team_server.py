@@ -1108,6 +1108,7 @@ def run_raw(cmd: list[str], cwd: str, timeout: int = 300) -> tuple[int, str, str
 #   claude   -p --output-format stream-json --verbose
 #   codex    exec --json
 #   opencode run --format json
+#   agy      -p --output-format stream-json
 # Events are normalised to {"kind": tool|tool_result|thought|message|usage|error|log|status, ...},
 # appended to `.agent-team/live/<slot>.events.jsonl` for the dashboard, and the final
 # answer text is reconstructed so the pipeline sees exactly what plain mode returned.
@@ -1309,6 +1310,64 @@ class ClaudeStreamParser(_JsonLinesParser):
         if self.result is not None and self.result.strip():
             return self.result.strip()
         return ("\n\n".join(self.texts).strip()) or self._deep_text_fallback()
+
+
+class AgyStreamParser(_JsonLinesParser):
+    """Antigravity `agy -p --output-format stream-json`: `init`, then `step_update` per step (user_input,
+    agent_response with `text_delta`s, tool with ACTIVE/DONE states), then `result` with the full response."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.texts: dict[int, str] = {}   # step_index -> streamed answer text
+        self.result: str | None = None
+
+    def handle(self, obj: dict) -> list[dict]:
+        event = obj.get("event")
+        events: list[dict] = []
+        if event == "init":
+            init = obj.get("init") or {}
+            events.append({"kind": "status", "text": f"Session started · {len(init.get('tools') or [])} tools"})
+        elif event == "step_update":
+            step = obj.get("step_update") or {}
+            idx, state, stype = step.get("step_index"), str(step.get("state") or ""), step.get("step_type")
+            if stype == "agent_response":
+                self.texts[idx] = self.texts.get(idx, "") + str(step.get("text_delta") or "")
+                if state != "ACTIVE" and self.texts[idx].strip():
+                    events.append({"kind": "message", "text": self.texts[idx].strip()})
+            elif stype == "tool":
+                info = step.get("tool_info") or {}
+                name = step.get("tool_name") or info.get("name") or "tool"
+                if state == "ACTIVE":
+                    params = info.get("parameters")
+                    if isinstance(params, dict):  # agy uses CamelCase keys (Path, CommandLine, TargetFile)
+                        params = {re.sub(r"(?<!^)(?=[A-Z])", "_", str(k)).lower(): v for k, v in params.items()}
+                        for alias, key in (("command_line", "command"), ("target_file", "path"),
+                                           ("absolute_path", "path"), ("search_path", "path")):
+                            if alias in params:
+                                params.setdefault(key, params[alias])
+                    events.append({"kind": "tool", "id": idx, "tool": name, "text": _tool_summary(params)})
+                else:
+                    events.append({"kind": "tool_result", "id": idx, "ok": state == "DONE",
+                                   "text": _short(info.get("output") or state, 240)})
+            usage = step.get("usage") or {}
+            ctx = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
+            if ctx:
+                self.context_tokens = ctx
+                events.append({"kind": "usage", "context": ctx, "output": int(usage.get("output_tokens") or 0)})
+        elif event == "result":
+            res = obj.get("result") or {}
+            self.result = res.get("response") if isinstance(res.get("response"), str) else None
+            self.usage_total = int((res.get("usage") or {}).get("total_tokens") or 0)
+            status = str(res.get("status") or "")
+            if status and status != "SUCCESS":
+                events.append({"kind": "error", "text": _short(self.result or status, 300)})
+            events.append({"kind": "status", "text": f"Finished · {res.get('num_turns', '?')} turns · {status or '?'}"})
+        return events
+
+    def final_text(self) -> str:
+        if self.result is not None and self.result.strip():
+            return self.result.strip()
+        return "\n\n".join(t for _, t in sorted(self.texts.items()) if t.strip()).strip() or self._deep_text_fallback()
 
 
 class CodexJsonParser(_JsonLinesParser):
@@ -1529,7 +1588,8 @@ def _stream_cli_output(
     except (FileNotFoundError, PermissionError) as exc:
         return 127, "", f"Executable not found or not runnable ({cmd[0]}): {exc}"
     proc_key = str(live_log_path) if live_log_path else None
-    proc_rec = {"proc": proc, "started": time.time(), "last": time.time(), "provider": provider, "restart": False}
+    proc_rec = {"proc": proc, "started": time.time(), "last": time.time(), "provider": provider, "restart": False,
+                "cwd": cwd}
     if proc_key:
         _LIVE_PROCS[proc_key] = proc_rec
 
@@ -1573,9 +1633,20 @@ def _stream_cli_output(
     # Automatic version of `/poke restart`: a call that has been silent for `idle_limit` seconds AND
     # whose whole process tree is idle (<1 % CPU on two samples 30 s apart) is hung, not thinking.
     # Before, such a call blocked its lane until the full ACP_CLI_TIMEOUT (15 min) ran out.
-    idle_limit = int(os.environ.get("ACP_CLI_IDLE_TIMEOUT", "600"))
+    idle_limit = int(os.environ.get("ACP_CLI_IDLE_TIMEOUT", "300"))
     next_idle_check = time.monotonic() + idle_limit
     idle_strikes = 0
+    # Plain-text CLIs print nothing until they finish: report their file changes so the Inspector shows progress.
+    files_seen = 0.0
+    next_files_check = time.monotonic() + 60 if not parser.structured else float("inf")
+
+    def file_activity() -> None:
+        nonlocal files_seen
+        count, newest, path = _workdir_changes(cwd)
+        if newest > max(files_seen, proc_rec["started"]):
+            files_seen = newest
+            emit([{"kind": "status", "text": f"✎ working on files: {count} changed, latest `{path}`"}])
+
     try:
         while open_streams:
             if _CANCEL_EVENT.is_set():
@@ -1593,15 +1664,20 @@ def _stream_cli_output(
             if proc_rec["restart"]:
                 _kill_process_tree(proc)
                 return 137, "", "Restarted by /poke: the call looked stuck (no output, no CPU)."
+            if time.monotonic() > next_files_check:
+                next_files_check = time.monotonic() + 60
+                file_activity()
             if idle_limit > 0 and time.monotonic() > next_idle_check:
                 next_idle_check = time.monotonic() + 30
+                if time.time() - proc_rec["last"] >= idle_limit:
+                    file_activity()  # new file changes count as output: the call is working, not hung
                 quiet = time.time() - proc_rec["last"]
                 if quiet >= idle_limit and proc.poll() is None:
                     cpu = sum(p["cpu"] for p in _proc_tree(proc.pid))
                     idle_strikes = idle_strikes + 1 if cpu < 1.0 else 0
                     if idle_strikes >= 2:
                         _kill_process_tree(proc)
-                        return 137, "", (f"Stuck-call watchdog: no output for {int(quiet)}s and no CPU use; "
+                        return 137, "", (f"Stuck-call watchdog: no output or file changes for {int(quiet)}s and no CPU use; "
                                          f"restarting on the next model (ACP_CLI_IDLE_TIMEOUT={idle_limit}).")
                 else:
                     idle_strikes = 0
@@ -2889,6 +2965,8 @@ class EndpointPool:
             cmd = [exe, "--dangerously-skip-permissions", "--disable-slash-commands"]
             if effort in ("low", "medium", "high"):
                 cmd += ["--effort", effort]
+            if structured and cli_supports(exe, ["--help"], "stream-json"):
+                return cmd + ["--output-format", "stream-json", "-p", prompt], AgyStreamParser()
             return cmd + ["-p", prompt], OutputParser()
         if provider == "claude":
             if structured and cli_supports(exe, ["--help"], "stream-json"):
@@ -5205,7 +5283,7 @@ TASK:
 1. Build a contract specifically for issue_number {issue_num}.
 2. Split into 1 to 3 subtasks with strictly non-overlapping `allowed_paths`.
 3. Give each subtask the `persona` whose skills fit it best: {", ".join(f"`{k}`" for k in PERSONAS)} (`developer` = general implementation, `designer` = UI/UX/styles, `optimizer` = performance & code quality, `tester` = automated tests & verification, `guardian` = security & validation, `writer` = docs & wording, `integrator` = data, config, APIs & CI). Split along these skills where it makes sense (e.g. implementation + tests).
-   Subtasks without `depends_on` run IN PARALLEL in separate checkouts (faster); list the ids a subtask needs first in `depends_on` (e.g. tests depend on the implementation).
+   Subtasks without `depends_on` run IN PARALLEL in separate checkouts (much faster) — prefer that. Add an id to `depends_on` ONLY when the subtask cannot be built or verified without that subtask's finished files (e.g. tests that run the new code). If it only needs to know names, types or an API of another subtask, spell that interface out in BOTH subtasks' `instructions` and keep them parallel.
    Mark each subtask `easy` or `heavy`{local_mini_note}, set `"live_mount": true` when live testing in the main checkout is needed, and pick an exact OpenCode model ID following ROUTING POLICY above if OpenCode models exist in the catalog (otherwise `"none"`).
 4. Return TWO sections separated by the exact delimiter `---CONTRACT_JSON---`:
    - Section 1 (Markdown): Contract reasoning, model choices vs. credits/80% quota rule, and any endpoint fallbacks noted.
@@ -11232,6 +11310,35 @@ def _proc_tree(pid: int) -> list[dict]:
     return sorted(tree, key=lambda r: -r["cpu"])
 
 
+_TEAM_DIRS = (".agent-team/", ".orcha/")  # written by the team itself, not by the worker
+
+
+def _workdir_changes(cwd: str, limit: int = 2000) -> tuple[int, float, str]:
+    """What the worker has touched in `cwd` per `git status` (edits + untracked files, ignored files skipped):
+    (file count, newest mtime, newest path). Cloud-backed CLIs (e.g. `agy`) think remotely and may print
+    nothing until they finish, so file changes are the only local sign that they are working."""
+    code, out, _ = run_raw(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=cwd, timeout=15)
+    if code != 0:
+        return 0, 0.0, ""
+    entries = out.split("\0")
+    count, newest, newest_path = 0, 0.0, ""
+    i = 0
+    while i < len(entries) and count < limit:
+        entry = entries[i]
+        i += 2 if entry[:1] in ("R", "C") else 1  # renames/copies carry the original path as an extra entry
+        path = entry[3:]
+        if len(entry) < 4 or path.startswith(_TEAM_DIRS):
+            continue
+        try:
+            mtime = os.stat(os.path.join(cwd, path)).st_mtime
+        except OSError:
+            continue  # deleted files have no mtime
+        count += 1
+        if mtime > newest:
+            newest, newest_path = mtime, path
+    return count, newest, newest_path
+
+
 def _find_poke_targets(cwd: str, query: str) -> list[tuple["TeamTracker", str]]:
     q = query.strip().lower()
     out = []
@@ -11275,7 +11382,14 @@ def poke_agent(cwd: str, tr: "TeamTracker", key: str, restart: bool = False) -> 
         facts.append(f"waiting on `{busy['cmd'][:70]}` (running {busy['etime']}, {busy['cpu']:.0f}% CPU)")
     elif tree:
         facts.append(f"the {rec.get('provider') or 'CLI'} process itself is {'thinking' if total_cpu > 1 else 'idle'} ({total_cpu:.0f}% CPU)")
-    stuck = bool(rec) and quiet > 600 and total_cpu < 1.0
+    files_quiet = None
+    if rec and rec.get("cwd"):
+        count, newest, path = _workdir_changes(rec["cwd"])
+        if newest > rec["started"]:
+            files_quiet = now - newest
+            facts.append(f"{count} file(s) changed in my working copy, latest `{path}` {_fmt_secs(files_quiet)} ago")
+    idle_limit = int(os.environ.get("ACP_CLI_IDLE_TIMEOUT", "300"))
+    stuck = bool(rec) and quiet > idle_limit and total_cpu < 1.0 and (files_quiet is None or files_quiet > idle_limit)
     tr.link(TeamTracker.HUB, key, "👉 poke!", kind="assign")
     excuse = _poke_excuse(cwd, sl, facts, tail)
     tr.link(key, TeamTracker.HUB, "💬 " + _one_line(excuse, 76), kind="message")
