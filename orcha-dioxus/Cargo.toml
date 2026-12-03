@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/orcha-core",
+    "crates/orcha-server",
+    "crates/orcha-ui",
+    "crates/orcha-integration-tests",
+]

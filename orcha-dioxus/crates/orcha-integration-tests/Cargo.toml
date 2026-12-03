@@ -1,0 +1,19 @@
+[package]
+name = "orcha-integration-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Cross-crate integration tests for the Orcha Dioxus/Rust workspace"
+
+[dev-dependencies]
+axum = "0.7"
+dioxus = { version = "0.6", default-features = false, features = ["macro", "html", "signals", "hooks"] }
+dioxus-ssr = "0.6"
+http-body-util = "0.1"
+orcha-core = { path = "../orcha-core" }
+orcha-server = { path = "../orcha-server" }
+orcha-ui = { path = "../orcha-ui" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }
