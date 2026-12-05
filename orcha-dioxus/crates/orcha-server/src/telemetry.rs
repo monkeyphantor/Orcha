@@ -10,7 +10,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use orcha_core::endpoints::{compute_window_pct, ALL_PROVIDERS, FIVE_HOURS_SECS, SEVEN_DAYS_SECS};
+use orcha_core::endpoints::{
+    compute_window_pct, normalize_providers, Provider, ALL_PROVIDERS, FIVE_HOURS_SECS,
+    SEVEN_DAYS_SECS,
+};
 use orcha_core::github::fetch_github_info;
 use orcha_core::models::{
     GitHubInfo, LocalModelInfo, OpenRouterQuota, ProviderLimitCard, ProviderUsageFile,
@@ -498,6 +501,74 @@ pub fn orcha_snapshot(project_dir: &Path) -> Value {
         "briefings": briefings,
         "todos": read_json_list::<Value>(&ui.join("todos.json")),
     })
+}
+
+/// The team roster for the UI panel: the server's last snapshot (`ui/roster.json`, written
+/// by `/roster`), or a basic list from config.json while none exists yet.
+/// Port of `orcha_roster()` in dashboard/03_orcha_channel.py.
+pub fn orcha_roster(project_dir: &Path) -> Value {
+    let cfg_raw = read_object(&team_dir(project_dir).join("config.json")).unwrap_or_default();
+    let configured: Vec<String> = cfg_raw
+        .get("active_providers")
+        .and_then(Value::as_array)
+        .map(|a| normalize_providers(a.iter().filter_map(Value::as_str)))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| ALL_PROVIDERS.contains(&p.as_str()))
+        .collect();
+    let active_default = configured.is_empty();
+    let active = if active_default {
+        ["gemini", "claude", "opencode", "open_ai"]
+            .map(String::from)
+            .to_vec()
+    } else {
+        configured
+    };
+    let snapshot = read_object(&ui_dir(project_dir).join("roster.json")).filter(|snap| {
+        snap.get("providers")
+            .and_then(Value::as_array)
+            .is_some_and(|p| !p.is_empty())
+    });
+    if let Some(mut snap) = snapshot {
+        let provs = snap
+            .get_mut("providers")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten();
+        for p in provs {
+            let on = p
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| active.iter().any(|a| a == id));
+            if let Some(o) = p.as_object_mut() {
+                o.insert("active".into(), json!(on));
+            }
+        }
+        let age = (now_epoch() - as_f64(snap.get("ts"))).max(0.0);
+        snap.insert("active".into(), json!(active));
+        snap.insert("active_default".into(), json!(active_default));
+        snap.insert("age".into(), json!(age));
+        return Value::Object(snap);
+    }
+    let providers: Vec<Value> = ALL_PROVIDERS
+        .iter()
+        .map(|pid| {
+            let cli = Provider::parse(pid).map_or(*pid, Provider::default_cli);
+            json!({"id": pid, "label": pid, "cli": cli,
+                   "installed": on_path(cli),
+                   "active": active.iter().any(|a| a == pid),
+                   "reason": "", "models": [], "model": "", "model_key": ""})
+        })
+        .collect();
+    json!({"providers": providers, "active": active, "active_default": active_default,
+           "disabled": cfg_raw.get("disabled_models").cloned().unwrap_or(json!([])),
+           "age": Value::Null, "fallback": true})
+}
+
+/// True when `cli` is an executable file somewhere on `PATH`.
+fn on_path(cli: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(cli).is_file()))
 }
 
 fn shorten_output(out: &str, running: bool) -> String {
@@ -1007,5 +1078,39 @@ mod tests {
         let out = snap["results"][0]["output"].as_str().expect("output");
         assert!(out.ends_with("\n```\n\n_… (shortened)_"));
         assert_eq!(snap["todos"], json!([]));
+    }
+
+    #[test]
+    fn orcha_roster_normalizes_active_and_reports_default() {
+        let dir = project();
+        let roster = orcha_roster(dir.path());
+        assert_eq!(roster["active_default"], json!(true));
+        assert_eq!(
+            roster["active"],
+            json!(["gemini", "claude", "opencode", "open_ai"])
+        );
+
+        atomic_write_json(
+            &dir.path().join(".agent-team/config.json"),
+            &json!({"active_providers": ["codex"]}),
+        )
+        .expect("config");
+        let roster = orcha_roster(dir.path());
+        assert_eq!(roster["fallback"], json!(true));
+        assert_eq!(roster["active"], json!(["open_ai"]));
+        assert_eq!(roster["active_default"], json!(false));
+
+        let ui = dir.path().join(".agent-team/ui");
+        fs::create_dir_all(&ui).expect("ui");
+        atomic_write_json(
+            &ui.join("roster.json"),
+            &json!({"providers": [{"id": "open_ai"}, {"id": "claude"}], "ts": now_epoch()}),
+        )
+        .expect("roster");
+        let roster = orcha_roster(dir.path());
+        assert_eq!(roster["active"], json!(["open_ai"]));
+        assert_eq!(roster["active_default"], json!(false));
+        assert_eq!(roster["providers"][0]["active"], json!(true));
+        assert_eq!(roster["providers"][1]["active"], json!(false));
     }
 }
