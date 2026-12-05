@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "api-roster",
+  "description": "Inferred from 10 real sample(s) by contracts.py; tighten by hand where needed.",
+  "type": "object",
+  "properties": {
+    "active": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "active_default": {
+      "type": "boolean"
+    },
+    "age": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "number"
+        }
+      ]
+    },
+    "disabled": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "fallback": {
+      "type": "boolean"
+    },
+    "providers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "cli": {
+            "type": "string"
+          },
+          "desc": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "installed": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "model_key": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "on": {
+                  "type": "boolean"
+                },
+                "tier": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "on",
+                "tier"
+              ]
+            }
+          },
+          "path": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "active",
+          "cli",
+          "id",
+          "installed",
+          "label",
+          "model",
+          "model_key",
+          "models",
+          "reason"
+        ]
+      }
+    },
+    "ts": {
+      "type": "number"
+    }
+  },
+  "required": [
+    "active",
+    "age",
+    "disabled",
+    "providers"
+  ]
+}
